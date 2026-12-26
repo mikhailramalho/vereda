@@ -1,6 +1,6 @@
 #include "walker/ranking.h"
 #include "walker/synthesis.h"
-#include "analysis/cells.h"
+#include "analysis/entry_ranges.h"
 #include "analysis/loops.h"
 #include "analysis/numerical.h"
 #include "ir/callee.h"
@@ -22,136 +22,40 @@ using namespace llvm;
 namespace vereda::walker {
 
 namespace {
-// Compute a disjunction of simultaneous ranges at each block entry.
-// Forget definitions inside the loop being ranked. This covers all finite
-// exits from it without having to bound its iterations or assume progress.
-// Only use the result after every edge is closed, including outer backedges.
-static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
-                        ArrayRef<Value *> inputs, function_ref<bool(Instruction &)> total) {
-  using State = DenseMap<Value *, ConstantRange>;
-  auto &f = *loop.getHeader()->getParent();
-  if (inputs.empty() || !loop.getParentLoop() || f.getInstructionCount() > 128)
-    return;
-  for (auto &i : instructions(f)) {
-    if (total(i))
-      continue;
-    if (!i.isShift() || !i.getType()->isIntegerTy() ||
-        !isa<Instruction, Argument, ConstantInt>(i.getOperand(0)))
-      return;
-    auto *count = dyn_cast<ConstantInt>(i.getOperand(1));
-    if (!count || count->getValue().uge(i.getType()->getIntegerBitWidth()))
-      return;
-  }
-
-  // Project away unrelated recurrences such as a long-running counter.
-  // An omitted operand is always read as the full range. Direct comparisons
-  // may still refine a tracked operand on either outgoing edge.
-  DenseSet<Value *> tracked;
-  SmallVector<Value *> pending(inputs);
-  while (!pending.empty()) {
-    auto *v = pending.pop_back_val();
-    if (!isa<Instruction, Argument>(v) || !loop.isLoopInvariant(v) ||
-        !tracked.insert(v).second)
-      continue;
-    if (auto *i = dyn_cast<Instruction>(v))
-      pending.append(i->op_begin(), i->op_end());
-  }
-
-  auto get = [](const State &state, Value *v) {
-    if (auto *c = dyn_cast<ConstantInt>(v))
-      return ConstantRange(c->getValue());
-    auto it = state.find(v);
-    return it == state.end() ? ConstantRange::getFull(v->getType()->getIntegerBitWidth())
-                             : it->second;
-  };
-  auto filter = [&](State &state, Value *condition, bool taken) {
-    if (!get(state, condition).contains(APInt(1, taken)))
-      return false;
-    auto *cmp = dyn_cast<ICmpInst>(condition);
-    if (!cmp || loop.contains(cmp))
-      return true;
-    auto pred = taken ? cmp->getPredicate() : cmp->getInversePredicate();
-    for (unsigned k : {0u, 1u}) {
-      auto *v = cmp->getOperand(k);
-      auto allowed = ConstantRange::makeAllowedICmpRegion(pred, get(state, cmp->getOperand(1 - k)));
-      auto range = get(state, v).intersectWith(allowed);
-      if (range.isEmptySet())
-        return false;
-      if (tracked.contains(v))
-        state.insert_or_assign(v, range);
-      pred = CmpInst::getSwappedPredicate(pred);
-    }
-    return true;
-  };
-  auto evaluate = [&](const State &state, Instruction &i) {
-    unsigned width = i.getType()->getIntegerBitWidth();
-    if (auto *op = dyn_cast<BinaryOperator>(&i))
-      return get(state, op->getOperand(0)).binaryOp(op->getOpcode(), get(state, op->getOperand(1)));
-    if (auto *cast = dyn_cast<CastInst>(&i))
-      return get(state, cast->getOperand(0)).castOp(cast->getOpcode(), width);
-    if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
-      auto a = get(state, cmp->getOperand(0)), b = get(state, cmp->getOperand(1));
-      if (a.icmp(cmp->getPredicate(), b))
-        return ConstantRange(APInt(1, 1));
-      if (a.icmp(cmp->getInversePredicate(), b))
-        return ConstantRange(APInt(1, 0));
-    }
-    if (auto *sel = dyn_cast<SelectInst>(&i)) {
-      auto result = ConstantRange::getEmpty(width);
-      for (bool taken : {true, false}) {
-        State arm = state;
-        if (filter(arm, sel->getCondition(), taken))
-          result = result.unionWith(get(arm, taken ? sel->getTrueValue() : sel->getFalseValue()));
-      }
-      return result;
-    }
-    return ConstantRange::getFull(width);
-  };
-
-  DenseMap<BasicBlock *, std::vector<State>> seen;
-  SmallVector<std::pair<BasicBlock *, unsigned>> work;
-  auto enqueue = [&](BasicBlock *block, State state) {
-    auto &states = seen[block];
-    if (!is_contained(states, state)) {
-      work.emplace_back(block, states.size());
-      states.push_back(std::move(state));
-    }
-  };
-  enqueue(&f.getEntryBlock(), State{});
-  unsigned budget = 1024;
-  while (!work.empty()) {
-    if (!budget--)
-      return;
-    auto [block, index] = work.pop_back_val();
-    State state = seen[block][index];
-    if (!loop.contains(block))
-      for (auto &i : *block)
-        if (!isa<PHINode>(i) && tracked.contains(&i))
-          state.insert_or_assign(&i, evaluate(state, i));
-    auto *term = block->getTerminator();
-    for (unsigned k = 0; k < term->getNumSuccessors(); ++k) {
-      State edge = state;
-      if (auto *br = dyn_cast<CondBrInst>(term))
-        if (!filter(edge, br->getCondition(), k == 0))
-          continue;
-      auto *dest = term->getSuccessor(k);
-      State next = edge;
-      if (!loop.contains(dest))
-        for (auto &phi : dest->phis())
-          if (tracked.contains(&phi))
-            next.insert_or_assign(&phi, get(edge, phi.getIncomingValueForBlock(block)));
-      enqueue(dest, std::move(next));
-    }
-  }
-
+static void constrainEntry(const analysis::EntryFacts &facts, Transition &tr, encode::Encoder &enc,
+                           memory::Memory &mem) {
   auto &t = enc.terms();
+  auto restrict = [&](analysis::EntryFacts::Signs signs, encode::Term x) {
+    if (!x || !x.isBV() || x.width() == 1)
+      return;
+    auto zero = t.bv(0, x.width());
+    if (!signs.negative)
+      tr.next = t.land(tr.next, t.lnot(t.slt(x, zero)));
+    if (!signs.zero)
+      tr.next = t.land(tr.next, t.lnot(t.eq(x, zero)));
+    if (!signs.positive)
+      tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
+  };
+  for (const auto &cell : facts.cells) {
+    auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root))
+                                            : enc.bound(cell.root);
+    if (p) {
+      if (cell.offset)
+        p = mem.advance(p, t.bv(uint64_t(cell.offset), mem.pointerBits()));
+      auto state = tr.preMem;
+      restrict(cell.signs, mem.load(state, p, cell.type));
+    }
+  }
+  for (auto [index, signs] : facts.phis)
+    restrict(signs, tr.pre[index]);
+  for (auto [value, signs] : facts.inputs)
+    restrict(signs, enc.bound(value));
+  if (!facts.ranges)
+    return;
   auto invariant = t.boolean(false);
-  for (const State &state : seen[loop.getHeader()]) {
+  for (const auto &alternative : *facts.ranges) {
     auto clause = t.boolean(true);
-    for (auto *v : inputs) {
-      auto range = get(state, v);
-      if (range.isFullSet())
-        continue;
+    for (const auto &[v, range] : alternative) {
       auto x = enc.bound(v);
       if (x && x.isBool())
         x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
@@ -166,362 +70,6 @@ static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
   tr.next = t.land(tr.next, invariant);
 }
 
-} // namespace
-
-// A finite monotone dataflow proof over SSA definitions and private
-// constant-offset memory cells using a sign-partitioned ConstantRange domain
-// {neg in [INT_MIN, 0), zero, pos in [1, INT_MAX]}. Partitioning by sign keeps
-// non-zero invariants exact (joining +1 and -1 never invents 0), preserves
-// exact arithmetic ranges on acyclic code, and widens any non-empty sign half
-// directly to its sign boundary on growth without any magic delay threshold.
-// Unknown producers supply the full domain. Never consult nowrap flags.
-class EntrySigns {
-  struct Domain {
-    ConstantRange neg;
-    ConstantRange pos;
-    bool zero = false;
-
-    static ConstantRange negAll(unsigned w) {
-      return ConstantRange(APInt::getSignedMinValue(w), APInt(w, 0));
-    }
-    static ConstantRange posAll(unsigned w) {
-      return w > 1 ? ConstantRange(APInt(w, 1), APInt::getSignedMinValue(w))
-                   : ConstantRange::getEmpty(w);
-    }
-    static Domain empty(unsigned w) {
-      return {ConstantRange::getEmpty(w), ConstantRange::getEmpty(w), false};
-    }
-    static Domain full(unsigned w) { return {negAll(w), posAll(w), true}; }
-    static Domain fromRange(const ConstantRange &r) {
-      unsigned w = r.getBitWidth();
-      if (r.isEmptySet())
-        return empty(w);
-      return {r.intersectWith(negAll(w), ConstantRange::Signed),
-              r.intersectWith(posAll(w), ConstantRange::Signed),
-              r.contains(APInt(w, 0))};
-    }
-    bool isEmpty() const { return neg.isEmptySet() && !zero && pos.isEmptySet(); }
-    bool operator==(const Domain &o) const {
-      return zero == o.zero && neg == o.neg && pos == o.pos;
-    }
-    static ConstantRange joinHalf(const ConstantRange &a, const ConstantRange &b,
-                                  const ConstantRange &limit, bool widen) {
-      if (a.isEmptySet())
-        return b;
-      if (b.isEmptySet() || a.contains(b))
-        return a;
-      return widen ? limit : a.unionWith(b, ConstantRange::Signed);
-    }
-    static Domain join(const Domain &a, const Domain &b, bool widen) {
-      unsigned w = a.neg.getBitWidth();
-      return {joinHalf(a.neg, b.neg, negAll(w), widen),
-              joinHalf(a.pos, b.pos, posAll(w), widen), a.zero || b.zero};
-    }
-    Domain intersect(const ConstantRange &guard) const {
-      unsigned w = neg.getBitWidth();
-      return {neg.intersectWith(guard, ConstantRange::Signed),
-              pos.intersectWith(guard, ConstantRange::Signed),
-              zero && guard.contains(APInt(w, 0))};
-    }
-    template <class Fn> void forEachPiece(Fn visit) const {
-      if (!neg.isEmptySet())
-        visit(neg);
-      if (zero)
-        visit(ConstantRange(APInt(neg.getBitWidth(), 0)));
-      if (!pos.isEmptySet())
-        visit(pos);
-    }
-  };
-
-  DominatorTree &dt;
-  DenseMap<Value *, Domain> values;
-  DenseSet<Value *> unaudited;
-  struct Cell {
-    Value *root;
-    int64_t offset = 0;
-    Type *type = nullptr;
-    SmallVector<StoreInst *> stores;
-    SmallVector<LoadInst *> loads;
-    Domain domain = Domain::empty(1);
-    // A pre-store path disqualifies just the headers it reaches.
-    SmallPtrSet<BasicBlock *, 2> unwrittenHeaders;
-  };
-  std::vector<Cell> cells;
-  DenseMap<LoadInst *, unsigned> loadCell;
-
-  // Follow precisely the CFG paths on which no full-width store has
-  // executed yet. A store cuts off that path, even if a different store
-  // cuts off another path into the same join. A load in the cut block
-  // still needs to follow the first store in instruction order.
-  static bool initialized(Cell &cell, BasicBlock *entry, LoopInfo &li) {
-    DenseMap<BasicBlock *, StoreInst *> first;
-    for (StoreInst *s : cell.stores) {
-      auto &store = first[s->getParent()];
-      if (!store || s->comesBefore(store))
-        store = s;
-    }
-    SmallPtrSet<BasicBlock *, 16> unwritten;
-    SmallVector<BasicBlock *> work{entry};
-    while (!work.empty()) {
-      auto *block = work.pop_back_val();
-      if (!unwritten.insert(block).second || first.count(block))
-        continue;
-      work.append(succ_begin(block), succ_end(block));
-    }
-    for (auto *block : unwritten)
-      if (li.isLoopHeader(block))
-        cell.unwrittenHeaders.insert(block);
-    return all_of(cell.loads, [&](LoadInst *l) {
-      auto *block = l->getParent();
-      auto *s = first.lookup(block);
-      return !unwritten.contains(block) || (s && s->comesBefore(l));
-    });
-  }
-
-  // Audit the entire object, not just the target loop. Admit non-overlapping
-  // constant-offset integer cells on globals and static allocas. Any escape,
-  // overlapping access, atomic operation or callee store declines the object.
-  // This is deliberately independent of alias-analysis guesses.
-  void discover(Function &f, LoopInfo &li, function_ref<bool(Instruction &)> total) {
-    analysis::privateScalarCells(f, dt, total, [&](analysis::ScalarCell slot) {
-      unsigned w = slot.type->getIntegerBitWidth();
-      Cell cell{slot.root, slot.offset, slot.type, std::move(slot.stores), std::move(slot.loads),
-                Domain::empty(w), {}};
-      if (auto *g = dyn_cast<GlobalVariable>(slot.root)) {
-        Constant *init = analysis::initialField(*g, uint64_t(slot.offset), slot.type);
-        if (!init)
-          return;
-        cell.domain = possible(init);
-      } else if (!initialized(cell, &f.getEntryBlock(), li)) {
-        return;
-      }
-      for (LoadInst *l : cell.loads)
-        loadCell[l] = cells.size();
-      cells.push_back(std::move(cell));
-    });
-  }
-
-  Domain possible(Value *v) const {
-    unsigned w = v->getType()->getIntegerBitWidth();
-    if (auto *c = dyn_cast<ConstantInt>(v))
-      return Domain::fromRange(ConstantRange(c->getValue()));
-    if (isa<Instruction>(v)) {
-      auto it = values.find(v);
-      return it == values.end() ? Domain::empty(w) : it->second;
-    }
-    return Domain::full(w);
-  }
-
-  std::optional<ConstantRange> guardRange(Value *v, ICmpInst *cmp, bool taken) const {
-    if (!cmp || unaudited.contains(v))
-      return std::nullopt;
-    bool swapped = cmp->getOperand(1) == v;
-    if (cmp->getOperand(swapped ? 1 : 0) != v)
-      return std::nullopt;
-    auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
-    if (!c)
-      return std::nullopt;
-    auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
-    return ConstantRange::makeExactICmpRegion(
-        taken ? pred : CmpInst::getInversePredicate(pred), c->getValue());
-  }
-
-  Domain filtered(Value *v, ICmpInst *cmp, bool taken) const {
-    Domain d = possible(v);
-    if (d.isEmpty())
-      return d;
-    if (auto g = guardRange(v, cmp, taken))
-      return d.intersect(*g);
-    return d;
-  }
-
-  // A branch testing this very SSA value constrains it on its taken
-  // edge and at uses dominated by that edge. The definition dominates
-  // the test, so re-executing the definition en route to such a use
-  // would require passing the test again. Guard facts alone never transfer to a reload.
-  Domain at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
-    Domain d = possible(v);
-    if (!isa<Instruction, Argument>(v) || unaudited.contains(v) || d.isEmpty())
-      return d;
-    for (User *user : v->users()) {
-      auto *cmp = dyn_cast<ICmpInst>(user);
-      if (!cmp)
-        continue;
-      for (User *test : cmp->users()) {
-        auto *br = dyn_cast<CondBrInst>(test);
-        if (!br || br->getSuccessor(0) == br->getSuccessor(1))
-          continue;
-        for (unsigned edge : {0u, 1u}) {
-          auto *dest = br->getSuccessor(edge);
-          if ((br->getParent() == block && dest == to) ||
-              dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
-            if (auto g = guardRange(v, cmp, edge == 0))
-              d = d.intersect(*g);
-        }
-      }
-    }
-    return d;
-  }
-
-  Domain transfer(Instruction *inst) const {
-    unsigned w = inst->getType()->getIntegerBitWidth();
-    if (auto *load = dyn_cast<LoadInst>(inst)) {
-      auto it = loadCell.find(load);
-      return it == loadCell.end() ? Domain::full(w) : cells[it->second].domain;
-    }
-    if (auto *phi = dyn_cast<PHINode>(inst)) {
-      Domain result = Domain::empty(w);
-      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
-        result = Domain::join(
-            result, at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent()),
-            /*widen=*/false);
-      return result;
-    }
-    if (auto *s = dyn_cast<SelectInst>(inst)) {
-      auto *cmp = dyn_cast<ICmpInst>(s->getCondition());
-      return Domain::join(filtered(s->getTrueValue(), cmp, true),
-                          filtered(s->getFalseValue(), cmp, false), /*widen=*/false);
-    }
-    if (auto *cast = dyn_cast<CastInst>(inst);
-        cast && isa<TruncInst, ZExtInst, SExtInst>(cast)) {
-      Domain result = Domain::empty(w);
-      possible(cast->getOperand(0)).forEachPiece([&](const ConstantRange &x) {
-        result = Domain::join(
-            result, Domain::fromRange(analysis::numerical::evalCast(cast->getOpcode(), x, w)),
-            /*widen=*/false);
-      });
-      return result;
-    }
-    if (auto *bin = dyn_cast<BinaryOperator>(inst)) {
-      Domain result = Domain::empty(w);
-      Domain lhs = possible(bin->getOperand(0)), rhs = possible(bin->getOperand(1));
-      lhs.forEachPiece([&](const ConstantRange &x) {
-        rhs.forEachPiece([&](const ConstantRange &y) {
-          result = Domain::join(
-              result,
-              Domain::fromRange(analysis::numerical::evalBinary(bin->getOpcode(), x, y)),
-              /*widen=*/false);
-        });
-      });
-      return result;
-    }
-    return Domain::full(w);
-  }
-
-public:
-  EntrySigns(DominatorTree &dt, LoopInfo &li, function_ref<bool(Instruction &)> total)
-      : dt(dt) {
-    discover(*dt.getRoot()->getParent(), li, total);
-    SmallVector<Instruction *> work, invalid;
-    for (Instruction &i : instructions(*dt.getRoot()->getParent())) {
-      if (!i.getType()->isIntegerTy())
-        continue;
-      work.push_back(&i);
-      auto *load = dyn_cast<LoadInst>(&i);
-      if (!(load && load->isSimple()) && !total(i))
-        invalid.push_back(&i);
-    }
-    while (!invalid.empty()) {
-      Instruction *i = invalid.pop_back_val();
-      if (!unaudited.insert(i).second)
-        continue;
-      for (User *u : i->users())
-        if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
-          invalid.push_back(use);
-    }
-    DenseMap<StoreInst *, Cell *> destinations;
-    auto update = [&](StoreInst *s, Cell &cell) {
-      Value *value = s->getValueOperand();
-      unsigned w = value->getType()->getIntegerBitWidth();
-      Domain incoming =
-          unaudited.contains(value) ? Domain::full(w) : at(value, s->getParent());
-      if (incoming.isEmpty())
-        return;
-      Domain next = Domain::join(cell.domain, incoming, /*widen=*/true);
-      if (next != cell.domain) {
-        cell.domain = next;
-        work.append(cell.loads.begin(), cell.loads.end());
-      }
-    };
-    for (Cell &cell : cells)
-      for (StoreInst *s : cell.stores) {
-        destinations[s] = &cell;
-        update(s, cell);
-      }
-    while (!work.empty()) {
-      Instruction *i = work.pop_back_val();
-      unsigned w = i->getType()->getIntegerBitWidth();
-      Domain now = transfer(i);
-      auto [it, fresh] = values.try_emplace(i, Domain::empty(w));
-      Domain next = Domain::join(it->second, now, /*widen=*/true);
-      if (next == it->second)
-        continue;
-      it->second = next;
-      for (User *u : i->users()) {
-        if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
-          work.push_back(use);
-        if (auto *store = dyn_cast<StoreInst>(u))
-          if (Cell *cell = destinations.lookup(store))
-            update(store, *cell);
-      }
-    }
-  }
-
-  void constrain(Loop &loop, Transition &tr, encode::Encoder &enc,
-                 memory::Memory &mem, bool prefix, function_ref<bool(Instruction &)> total) const {
-    auto &t = enc.terms();
-    BasicBlock *header = loop.getHeader();
-    auto restrict = [&](const Domain &d, encode::Term x) {
-      if (d.isEmpty() || !x || !x.isBV() || x.width() == 1)
-        return;
-      auto zero = t.bv(0, x.width());
-      if (d.neg.isEmptySet())
-        tr.next = t.land(tr.next, t.lnot(t.slt(x, zero)));
-      if (!d.zero)
-        tr.next = t.land(tr.next, t.lnot(t.eq(x, zero)));
-      if (d.pos.isEmptySet())
-        tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
-    };
-    // The cell invariant holds at a header only after initialization. Locals
-    // allocated or initialized inside the target are not pre-state facts.
-    for (const Cell &cell : cells) {
-      if (auto *a = dyn_cast<AllocaInst>(cell.root))
-        if (!dt.dominates(a, header) || cell.unwrittenHeaders.contains(header))
-          continue;
-      auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root))
-                                              : enc.bound(cell.root);
-      if (p) {
-        if (cell.offset)
-          p = mem.advance(p, t.bv(uint64_t(cell.offset), mem.pointerBits()));
-        auto state = tr.preMem;
-        restrict(cell.domain, mem.load(state, p, cell.type));
-      }
-    }
-    unsigned index = 0;
-    for (PHINode &phi : header->phis()) {
-      if (phi.getType()->isIntegerTy())
-        restrict(possible(&phi), tr.pre[index]);
-      ++index;
-    }
-    // Only the scalar walk keeps outside inputs as stable fresh bindings.
-    if (prefix)
-      return;
-    DenseSet<Value *> seen;
-    SmallVector<Value *> inputs;
-    for (BasicBlock *b : loop.blocks())
-      for (Instruction &i : *b)
-        for (Value *v : i.operands())
-          if (v->getType()->isIntegerTy() && isa<Instruction, Argument>(v) &&
-              loop.isLoopInvariant(v) && dt.dominates(v, header->getTerminator()) &&
-              seen.insert(v).second) {
-            restrict(at(v, header), enc.bound(v));
-            inputs.push_back(v);
-          }
-    entryRanges(loop, tr, enc, inputs, total);
-  }
-};
-
-namespace {
 static bool sameObject(ICmpInst *cmp) {
   // Do not let an order chosen for laying out unrelated allocations
   // become an invariant of the program. Require one fixed object for
@@ -1205,8 +753,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     return false;
   auto &tr = relations.front();
   if (!analysis->signs)
-    analysis->signs = std::make_shared<EntrySigns>(analysis->dt, li, total);
-  analysis->signs->constrain(target, tr, enc, mem, prefix, total);
+    analysis->signs = analysis::entrySigns(analysis->dt, li, total);
+  constrainEntry(analysis::entryFacts(*analysis->signs, target, prefix, total), tr, enc, mem);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {

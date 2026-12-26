@@ -1,11 +1,11 @@
 #include "analysis/cells.h"
 #include "analysis/octagons.h"
+#include "analysis/forward_fixpoint.h"
 #include "analysis/call_slice.h"
 #include "analysis/intervals.h"
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -527,8 +527,7 @@ struct State {
 
 using Block = const BasicBlock *;
 struct Plan {
-  SmallVector<Block> order;
-  DenseSet<Block> headers;
+  ForwardFixpoint<State> flow;
   DenseMap<Block, SmallVector<V>> live;
   DenseMap<const Instruction *, SmallVector<V>> dead;
   Thresholds marks;
@@ -586,14 +585,8 @@ private:
       if (f->isDeclaration() || plans.contains(f))
         continue;
       Plan &plan = plans[f];
-      DenseSet<Block> seen;
-      for (Block b : ReversePostOrderTraversal<const Function *>(f)) {
-        seen.insert(b);
-        plan.order.push_back(b);
-        if (any_of(predecessors(b),
-                   [&](Block p) { return !seen.contains(p) || p == b; })) {
-          plan.headers.insert(b);
-        }
+      plan.flow.prepare(*f, /*includeUnreachable=*/true);
+      for (Block b : plan.flow.order) {
         for (const Instruction &i : *b) {
           if (auto *a = dyn_cast<AllocaInst>(&i); a && cell(a))
             eligible.insert(a);
@@ -614,15 +607,12 @@ private:
               if (auto *c = dyn_cast<ConstantInt>(operand); c && supported(c)) {
                 const APInt &v = c->getValue();
                 auto &marks = plan.marks[bits(c)];
-                marks.insert(marks.end(), {v - 1, v, v + 1});
+                addThreshold(marks, v);
               }
         }
       }
-      for (auto &[w, marks] : plan.marks) {
-        llvm::sort(marks,
-                   [](const APInt &a, const APInt &b) { return a.ult(b); });
-        marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
-      }
+      for (auto &[w, marks] : plan.marks)
+        sortThresholds(marks, /*signedOrder=*/false);
     }
     // Under unreach-call seed loop dimensions in functions that can
     // reach the property. Other callees enter through an actual data
@@ -632,8 +622,8 @@ private:
     for (auto &[f, plan] : plans) {
       if (!slice.relevant.empty() && !slice.relevant.contains(f))
         continue;
-      for (Block b : plan.order) {
-        if (plan.headers.contains(b))
+      for (Block b : plan.flow.order) {
+        if (plan.flow.headers.contains(b))
           for (const auto &phi : b->phis())
             todo.push_back(&phi);
         for (const auto &i : *b)
@@ -800,15 +790,16 @@ private:
 
   static bool update(std::optional<State> &old, State incoming,
                      const Thresholds &marks) {
-    if (old) {
-      incoming = old->merge(incoming, [&](const Fact &a, const Fact &b) {
-        return widen(a, b, marks);
-      });
-      if (incoming == *old)
-        return false;
-    }
-    old = std::move(incoming);
-    return true;
+    return ForwardFixpoint<State>::updateSummary(old, std::move(incoming),
+        [&](State &previous, const State &now) {
+          State joined = previous.merge(now, [&](const Fact &a, const Fact &b) {
+            return widen(a, b, marks);
+          });
+          if (joined == previous)
+            return false;
+          previous = std::move(joined);
+          return true;
+        });
   }
 
   // A summary relates the integer return and output cells to input cells
@@ -977,81 +968,70 @@ private:
     }
     DenseMap<Block, State> out, heads;
     std::optional<State> returns;
-    auto pass = [&](bool descending) {
-      bool changed = false;
-      for (Block b : plan.order) {
-        std::optional<State> current;
-        if (b == &f.getEntryBlock())
-          current = seed;
-        for (Block p : predecessors(b)) {
-          auto it = out.find(p);
-          if (it == out.end())
-            continue;
-          State edge = it->second;
-          if (auto *br = dyn_cast<CondBrInst>(p->getTerminator());
-              br && br->getSuccessor(0) != br->getSuccessor(1) &&
-              !edge.assume(br->getCondition(), br->getSuccessor(0) == b))
-            continue;
-          auto mappings = inherited;
-          if (auto live = plan.live.find(b); live != plan.live.end())
-            for (V v : live->second)
-              if (!isa<Argument>(v))
-                mappings.emplace_back(v, v);
-          for (auto &phi : b->phis())
-            if (needed.contains(&phi))
-              mappings.emplace_back(&phi, phi.getIncomingValueForBlock(p));
-          State next = edge.project(mappings);
-          current = current ? current->join(next) : std::move(next);
-        }
-        if (!current)
-          continue;
-        State &s = *current;
-        if (plan.headers.contains(b)) {
-          auto [it, first] = heads.try_emplace(b, s);
-          State &old = it->second;
-          if (!first)
-            s = old.merge(s, [&](const Fact &a, const Fact &b) {
-              return descending ? a.meet(b) : widen(a, b, plan.marks);
-            });
-          changed |= first || s != old;
-          old = s;
-          if (descending)
-            results.insert_or_assign(b, s);
-        }
-        bool reachable = true;
-        for (const Instruction &i :
-             make_range(b->getFirstNonPHIIt(), b->end())) {
-          if (!transfer(s, i)) {
-            reachable = false;
-            break;
-          }
-          if (auto last = plan.dead.find(&i); last != plan.dead.end())
-            for (V v : last->second)
-              s.forget(v);
-        }
-        if (!reachable) {
-          out.erase(b);
-          continue;
-        }
-        if (auto *ret = dyn_cast<ReturnInst>(b->getTerminator());
-            ret && descending) {
-          auto mappings = inherited;
-          if (ret->getReturnValue() &&
-              ret->getReturnValue()->getType()->isIntegerTy() &&
-              supported(ret->getReturnValue()))
-            mappings.emplace_back(&f, ret->getReturnValue());
-          State next = s.project(mappings);
-          returns = returns ? returns->join(next) : std::move(next);
-        }
-        out.insert_or_assign(b, std::move(s));
+    auto transferBlock = [&](Block b, unsigned, bool ascending, bool &changed) {
+      bool descending = !ascending;
+      std::optional<State> current;
+      if (b == &f.getEntryBlock())
+        current = seed;
+      auto project = [&](Block p, State edge) {
+        auto mappings = inherited;
+        if (auto live = plan.live.find(b); live != plan.live.end())
+          for (V v : live->second)
+            if (!isa<Argument>(v))
+              mappings.emplace_back(v, v);
+        for (auto &phi : b->phis())
+          if (needed.contains(&phi))
+            mappings.emplace_back(&phi, phi.getIncomingValueForBlock(p));
+        State next = edge.project(mappings);
+        current = current ? current->join(next) : std::move(next);
+      };
+      auto assume = [](State &edge, V condition, bool taken) {
+        return edge.assume(condition, taken);
+      };
+      plan.flow.incoming<false>(b, out, assume, project);
+      if (!current)
+        return;
+      State &s = *current;
+      if (plan.flow.headers.contains(b)) {
+        auto [it, first] = heads.try_emplace(b, s);
+        State &old = it->second;
+        if (!first)
+          s = old.merge(s, [&](const Fact &a, const Fact &b) {
+            return descending ? a.meet(b) : widen(a, b, plan.marks);
+          });
+        changed |= first || s != old;
+        old = s;
+        if (descending)
+          results.insert_or_assign(b, s);
       }
-      return changed;
+      bool reachable = true;
+      for (const Instruction &i :
+           make_range(b->getFirstNonPHIIt(), b->end())) {
+        if (!transfer(s, i)) {
+          reachable = false;
+          break;
+        }
+        if (auto last = plan.dead.find(&i); last != plan.dead.end())
+          for (V v : last->second)
+            s.forget(v);
+      }
+      if (!reachable) {
+        out.erase(b);
+        return;
+      }
+      if (auto *ret = dyn_cast<ReturnInst>(b->getTerminator());
+          ret && descending) {
+        auto mappings = inherited;
+        if (ret->getReturnValue() &&
+            ret->getReturnValue()->getType()->isIntegerTy() &&
+            supported(ret->getReturnValue()))
+          mappings.emplace_back(&f, ret->getReturnValue());
+        State next = s.project(mappings);
+        returns = returns ? returns->join(next) : std::move(next);
+      }
+      out.insert_or_assign(b, std::move(s));
     };
-    // Every cycle crosses a retreating edge. Ascend until no projection
-    // grows there, then apply one descending transfer to recover guards.
-    while (!plan.headers.empty() && pass(false))
-      ;
-    pass(true);
+    plan.flow.solve(/*ascendAcyclic=*/false, /*descents=*/1, transferBlock);
     if (returns && update(plan.returned, std::move(*returns), plan.marks))
       for (auto *caller : plan.callers)
         pending.insert(caller);
@@ -1063,7 +1043,7 @@ public:
   std::vector<Candidate> analyse(const Function &entry) {
     prepare(entry);
     if (needed.empty() ||
-        none_of(plans, [](auto &p) { return !p.second.headers.empty(); }))
+        none_of(plans, [](auto &p) { return !p.second.flow.headers.empty(); }))
       return {};
     State initial;
     for (V v : plans.find(&entry)->second.used) {

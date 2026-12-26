@@ -15,6 +15,7 @@ class Instruction;
 
 namespace vereda::analysis {
 
+class ModuleAnalyses;
 struct ScalarFact {
   const llvm::BasicBlock *header;
   const llvm::GlobalVariable *global;
@@ -24,7 +25,7 @@ struct ScalarFact {
 enum class Exclusion { None, NoTarget, Invariant };
 Exclusion excludesErrorCalls(llvm::Function &entry, bool pragmaBounds,
                              std::vector<const llvm::Instruction *> &unknownTargets,
-                             std::vector<ScalarFact> *facts);
+                             std::vector<ScalarFact> *facts, ModuleAnalyses *shared = nullptr);
 
 // Blocks that every execution reaches unless an earlier loop runs forever or
 // undefined behaviour ends it: those on the only path from entry, through calls

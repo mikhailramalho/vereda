@@ -1,6 +1,8 @@
 #include "analysis/reachability.h"
+#include "analysis/loop_cache.h"
 #include "analysis/cells.h"
 #include "analysis/numerical.h"
+#include "analysis/forward_fixpoint.h"
 #include "analysis/writes.h"
 #include "ir/address_integers.h"
 #include "ir/callee.h"
@@ -9,7 +11,6 @@
 #include <functional>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -175,7 +176,7 @@ static bool privateTable(GlobalVariable &table, PHINode &row, LoadInst *seed,
 // Enumerate a constant-stride pointer recurrence up to a proven exit.
 // A dominating edge can rule out the call, the backedge, or both. Without
 // a proven stop the next load could be beyond the initializer.
-static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
+static bool tableFormat(CallBase &call, Function &f, LoadInst &format, LoopCache &cache) {
   const DataLayout &dl = call.getDataLayout();
   if (!format.isSimple() || format.getPointerAddressSpace() || !format.getType()->isPointerTy() ||
       dl.getPointerSizeInBits() > 64)
@@ -185,8 +186,7 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
   if (!row || row->getNumIncomingValues() != 2 || !row->getType()->isPointerTy() ||
       row->getType()->getPointerAddressSpace())
     return false;
-  DominatorTree dt(*call.getFunction());
-  LoopInfo loops(dt);
+  auto &[dt, loops] = cache.get(*call.getFunction());
   Loop *loop = loops.getLoopFor(row->getParent());
   if (!loop || loop->getHeader() != row->getParent() || !loop->getLoopLatch() ||
       !loop->getLoopPredecessor() || !loop->contains(call.getParent()))
@@ -244,12 +244,12 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
   return false;
 }
 
-static bool simpleFormat(CallBase &call, Function &f) {
+static bool simpleFormat(CallBase &call, Function &f, LoopCache &cache) {
   if (!f.isVarArg() || !f.arg_size() || call.arg_size() < f.arg_size())
     return false;
   Value *format = call.getArgOperand(f.arg_size() - 1);
   if (auto *load = dyn_cast<LoadInst>(format))
-    return tableFormat(call, f, *load);
+    return tableFormat(call, f, *load, cache);
   return simpleLiteral(call, f, format);
 }
 
@@ -267,8 +267,9 @@ namespace {
 // and one for the rest.
 class Scan {
 public:
-  Scan(Function &entry, bool pragmaBounds, std::vector<const Instruction *> &unknownTargets)
-      : entry(entry), pragmaBounds(pragmaBounds), unknownTargets(unknownTargets) {}
+  Scan(Function &entry, bool pragmaBounds, std::vector<const Instruction *> &unknownTargets,
+       LoopCache &cache)
+      : cache(cache), entry(entry), pragmaBounds(pragmaBounds), unknownTargets(unknownTargets) {}
 
   Exclusion run() {
     collect();
@@ -287,9 +288,7 @@ public:
     for (Function &f : *entry.getParent()) {
       if (f.isDeclaration() || !at.contains(&f.getEntryBlock().front()))
         continue;
-      DominatorTree dt(f);
-      LoopInfo loops(dt);
-      for (Loop *loop : loops.getLoopsInPreorder())
+      for (Loop *loop : cache.get(f).loops.getLoopsInPreorder())
         if (auto input = at.find(&loop->getHeader()->front()); input != at.end())
           for (const Cell *cell : deciding) {
             // The witness has a name only for a whole global.
@@ -406,7 +405,7 @@ private:
     auto add = [&](const APInt &c) {
       if (c.getActiveBits() <= width || c.getSignificantBits() <= width) {
         APInt v = c.sextOrTrunc(width);
-        out.append({v - 1, v, v + 1});
+        addThreshold(out, v);
       }
     };
     add(APInt(width, 0));
@@ -432,8 +431,7 @@ private:
                    seen.insert(user).second)
           work.push_back(user);
     }
-    llvm::sort(out, [](const APInt &a, const APInt &b) { return a.ult(b); });
-    out.erase(llvm::unique(out), out.end());
+    sortThresholds(out, /*signedOrder=*/false);
     return out;
   }
 
@@ -463,8 +461,7 @@ private:
     };
     walk(entry);
     for (Function *f : reverse(calls))
-      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(f))
-        order[block] = order.size();
+      pending.append(*f);
     cells = privateCells(m);
     for (Cell &cell : cells) {
       // Only a scalar that changes needs a value at each point.
@@ -521,7 +518,7 @@ private:
     for (Argument &arg : f.args())
       if (tracked(arg.getType()))
         hold(arg);
-    DominatorTree tree(f);
+    auto &tree = cache.get(f).dt;
     DenseMap<const DomTreeNode *, unsigned> own; // the end of a block's own slots
     SmallVector<std::pair<DomTreeNode *, bool>> work{{tree.getRootNode(), false}};
     while (!work.empty()) {
@@ -595,20 +592,7 @@ private:
       if (tracked(arg.getType()))
         put(arg, full(arg.getType()), start);
     enter(context, &entry.getEntryBlock().front(), start);
-    // The values are final once a visit of every reached point changes none.
-    do {
-      while (!pending.empty()) {
-        Point *point = std::get<2>(*pending.begin());
-        pending.erase(pending.begin());
-        if (!visit(*point))
-          return false;
-      }
-      grew = false;
-      for (unsigned n = 0, size = inputs.list.size(); n < size; ++n)
-        if (!visit(inputs.list[n]))
-          return false;
-    } while (grew);
-    return true;
+    return pending.solve(inputs.list, grew, [&](Point &point) { return visit(point); });
   }
 
   // Settles every goal, with one scalar at a time. An execution that calls
@@ -780,7 +764,7 @@ private:
   }
 
   void enqueue(Point &point) {
-    pending.insert({order.lookup(point.next->getParent()), point.sequence, &point});
+    pending.enqueue(point.next->getParent(), point.sequence, point);
   }
 
   ConstantRange get(Value *v, const State &state) {
@@ -824,9 +808,9 @@ private:
   void narrow(Value *operand, const ConstantRange &now, State &state) {
     if (auto it = current.find(operand); it != current.end())
       for (unsigned n : it->second)
-        state.scalars.set(n, state.scalars.get(n).intersectWith(now));
+        narrowCell(state.scalars, n, now);
     if (auto it = slots.find(operand); key && it != slots.end())
-      state.registers.set(it->second, state.registers.get(it->second).intersectWith(now));
+      narrowCell(state.registers, it->second, now);
   }
 
   // Narrows the state by v being nonzero, or zero; false: it cannot be. A
@@ -843,12 +827,8 @@ private:
     auto *cmp = dyn_cast<ICmpInst>(v);
     if (!cmp || !comparable(*cmp))
       return true;
-    auto refined =
-        numerical::refineICmp(nonzero ? cmp->getPredicate() : cmp->getInversePredicate(),
-                              get(cmp->getOperand(0), state), get(cmp->getOperand(1), state));
-    narrow(cmp->getOperand(0), refined.lhs, state);
-    narrow(cmp->getOperand(1), refined.rhs, state);
-    return refined.feasible;
+    return refineComparison(*cmp, nonzero, [&](Value *v) { return get(v, state); },
+                            [&](Value *v, const ConstantRange &r) { narrow(v, r, state); });
   }
 
   // Of a pointer only a test against null says something.
@@ -1021,7 +1001,7 @@ private:
         if (f->getMetadata("vereda.closed.formatter")) {
           auto [it, fresh] = simpleFormatCache.try_emplace(call);
           if (fresh)
-            it->second = simpleFormat(*call, *f);
+            it->second = simpleFormat(*call, *f, cache);
           if (it->second) {
             unknown();
             continue;
@@ -1137,6 +1117,7 @@ private:
     return full(i.getType());
   }
 
+  LoopCache &cache;
   Function &entry;
   bool pragmaBounds;
   std::vector<const Instruction *> &unknownTargets;
@@ -1154,9 +1135,6 @@ private:
   const Ranges none;
   DenseMap<const BasicBlock *, std::pair<unsigned, unsigned>> stale; // slots to forget on entry
   DenseMap<const BasicBlock *, SmallVector<BasicBlock *, 2>> decidersOf;
-  // Callers first, and in each function predecessors first, so that most
-  // joins are complete before the point is visited.
-  DenseMap<const BasicBlock *, unsigned> order;
   SmallPtrSet<const Instruction *, 4> warned;
   DenseMap<const CallBase *, bool> simpleFormatCache;
   // The calls where a walk stops: every error call, and calls that lead to one.
@@ -1174,7 +1152,7 @@ private:
   // Before: at the continuation of a call, without its effect.
   Points inputs, before;
   DenseMap<const BasicBlock *, SmallVector<Point *, 1>> points; // the first walk's
-  std::set<std::tuple<unsigned, unsigned, Point *>> pending;
+  ForwardFixpoint<Point>::Worklist pending;
   bool grew = false; // some value did since the last visit of all points
 
   // Of the visit in hand: the blocks still to follow; and of the block in hand
@@ -1189,9 +1167,10 @@ private:
 
 Exclusion excludesErrorCalls(Function &entry, bool pragmaBounds,
                              std::vector<const Instruction *> &unknownTargets,
-                             std::vector<ScalarFact> *facts) {
+                             std::vector<ScalarFact> *facts, ModuleAnalyses *shared) {
   unknownTargets.clear();
-  Scan scan(entry, pragmaBounds, unknownTargets);
+  LoopCache local;
+  Scan scan(entry, pragmaBounds, unknownTargets, shared ? *shared : local);
   auto result = scan.run();
   if (facts && result == Exclusion::Invariant)
     scan.exportFacts(*facts);

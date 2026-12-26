@@ -3524,7 +3524,8 @@ static int run(int argc, char **argv) {
     std::vector<const Instruction *> unknownTargets;
     std::vector<vereda::analysis::ScalarFact> facts;
     auto proof = vereda::analysis::excludesErrorCalls(
-        *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
+        *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr,
+        &moduleCache.analyses());
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
     vereda::analysis::ClosurePath path;
@@ -3748,7 +3749,8 @@ static int run(int argc, char **argv) {
     outs().flush();
     vereda::analysis::AffineStats affineStats;
     affine = vereda::analysis::affineCandidates(
-        *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+        *fn, {property == Property::UnreachCall, multiProperty}, &affineStats,
+        &moduleCache.analyses());
     info() << "Affine analysis coordinates: " << affineStats.coordinates
            << " in " << affineStats.hulls << " hulls, " << affine.size()
            << " equalities\n";
