@@ -2113,7 +2113,7 @@ public:
 
   void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
     Term invalid;
-    if (opts.property == Property::ValidMemSafety) {
+    if (accessChecked()) {
       invalid = enc.fresh(Type::getInt1Ty(i.getContext()), "sc_invalid_access");
       assertion(i, t.land(guard, invalid), "dereference failure: invalid shared access", "",
                 &threadMemoryAdmission, checks::Property::InvalidPointer);
@@ -2287,6 +2287,17 @@ public:
       if (fragment)
         threadRequire(guard, t.eq(v, t.concat(bytes[b].prov, bytes[b].data)));
       size_t index = events.events.size();
+      if (opts.uninitCheck) {
+        auto &shadow = eventInit[index];
+        if (!write)
+          shadow.value = enc.fresh(Type::getInt1Ty(i.getContext()), "sc_initialized");
+        else if (auto *store = dyn_cast<StoreInst>(&i)) {
+          Value *v = store->getValueOperand();
+          auto it = shadows.find(v);
+          shadow.value = it == shadows.end() ? t.boolean(!threadUninitialized(v)) : it->second[b];
+        } else
+          shadow.value = t.boolean(true);
+      }
       concurrency::Event e{write ? concurrency::Event::Write : concurrency::Event::Read,
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
@@ -2338,6 +2349,11 @@ public:
       auto &e = events.events[threadMemoryEvents[b]];
       e.kind = concurrency::Event::RMW;
       e.readValue = e.value;
+      if (opts.uninitCheck) {
+        auto &shadow = eventInit[threadMemoryEvents[b]];
+        shadow.read = shadow.value;
+        shadow.value = written ? t.lor(written, shadow.read) : t.boolean(true);
+      }
       Term bits = t.concat(bytes[b].prov, bytes[b].data);
       e.value = written ? t.ite(written, bits, e.readValue) : bits;
     }
@@ -3366,9 +3382,24 @@ public:
                            event.kind == concurrency::Event::RMW)) {
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
+        if (opts.uninitCheck)
+          eventInit[event.position].initial = mem.isInitialised(threadInitial, event.object, 1);
       }
     if (tracksLeaks() && !threadHeap.empty())
       threadLeaks(frees);
+    // Attach the shadow after decoding provenance, before read-from selection.
+    // Data and initializedness must always come from the same byte writer,
+    // even for equal data, failed compare-exchanges and partial copies.
+    auto tagged = [&](Term ok, Term byte) {
+      return t.concat(t.ite(ok, t.bv(1, 1), t.bv(0, 1)), byte);
+    };
+    for (const auto &[index, shadow] : eventInit) {
+      auto &event = events.events[index];
+      event.value = tagged(shadow.value, event.value);
+      event.width = event.value.width();
+      if (event.initialValue) event.initialValue = tagged(shadow.initial, event.initialValue);
+      if (event.readValue) event.readValue = tagged(shadow.read, event.readValue);
+    }
   }
 
   // A prefix can stop anywhere. Only a genuine wait in the final state
@@ -4284,7 +4315,7 @@ public:
       for (const auto &local : sharedStack)
         if (mem.object(use.pointer) == mem.object(local.pointer))
           synchronizationInvalid.push_back(t.land(use.guard, t.lnot(stackLive(local, use.clock))));
-    // Keep unsupported storage outside the encoding. For valid-memsafety,
+    // Keep unsupported storage outside the encoding. With pointer checks,
     // bounds and lifetime violations within that domain are property failures.
     // Other properties still require proof of safe access for admission.
     std::vector<Term> heapInvalid;
@@ -19469,6 +19500,7 @@ private:
       stackIndex.add(mem.object(p), t.constant(mem.object(p)) != nullptr);
       sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
       mem.markGarbage(threadInitial, p);
+      if (opts.uninitCheck) mem.markUninitialised(threadInitial, p);
     } else if (threads || mutexOnly)
       threadLocals.emplace_back(trace.thread, mem.object(p));
     mem.setRootType(p, a.getAllocatedType(),
@@ -19567,7 +19599,14 @@ private:
       if (!opts.uninitCheck || !counts(false))
         return;
       uint64_t bytes = mem.layout().getTypeStoreSize(ty).getFixedValue();
-      Term ok = mem.isInitialised(st, p, bytes);
+      Term ok = t.boolean(true);
+      if (threads && !privateAddress(p)) {
+        for (size_t index : threadMemoryEvents) {
+          auto shadow = eventInit.lookup(index);
+          ok = t.land(ok, shadow.read ? shadow.read : shadow.value);
+        }
+      } else
+        ok = mem.isInitialised(st, p, bytes);
       if (!t.isTrue(ok)) {
         // ESBMC's wording for a named variable, whose declare InstCombine
         // may have lowered to a dbg_value of its address; ESBMC checks no
@@ -19625,6 +19664,13 @@ private:
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
         Term bits = threadAccess(inst, p, ty, {}, false, guard, st);
+        if (opts.uninitCheck && copyOnly(l)) {
+          auto &bytes = shadows[l];
+          bytes.clear();
+          for (size_t index : threadMemoryEvents)
+            bytes.push_back(eventInit.lookup(index).value);
+        } else if (!l->use_empty())
+          checkInitRead(p, l->getPointerOperand(), ty);
         if (copy) {
           Term byte = events.events[threadMemoryEvents.front()].value;
           copiedProvenance[l] = t.extract(byte, byte.width() - 1, 8);
@@ -19742,7 +19788,9 @@ private:
                              enc.toBits(enc.value(v), v->getType())});
       else
         writes(*w, guard, p);
-      accessChecks(inst, guard, p, v->getType(), st);
+      // Shared storage is checked by threadAccessCheck against allocation
+      // and release clocks. The worker's initial frame has no such order.
+      if (!shared) accessChecks(inst, guard, p, v->getType(), st);
       Term bits = enc.toBits(enc.value(v), v->getType());
       // Keep access checks and events, but leave the byte and its pointer
       // provenance intact, including when summarising the loop.
@@ -19756,7 +19804,7 @@ private:
           mem.eventBytes(st, p, std::vector<memory::State::Cell>{{bits, tag}});
       if (threads && !shared && threadUninitialized(v))
         mem.markUninitialised(st, p);
-      if (auto it = shadows.find(v); it != shadows.end())
+      if (auto it = shadows.find(v); !shared && it != shadows.end())
         mem.setInitBytes(st, p, it->second);
       // A strong update to a site row would also update every other
       // generation at that site. Preserve the concrete arm and forget
@@ -19810,10 +19858,14 @@ private:
       Term p = enc.value(rmw->getPointerOperand());
       if ((threads || mutexOnly) && mutexStorage(rmw->getPointerOperand(), p))
         throw Unsupported("raw mutex atomic access");
-      accessChecks(inst, guard, p, rmw->getType(), st);
-      checkInitRead(p, rmw->getPointerOperand(), rmw->getType());
+      bool shared = threads && !privateAddress(p);
+      if (!shared) {
+        accessChecks(inst, guard, p, rmw->getType(), st);
+        checkInitRead(p, rmw->getPointerOperand(), rmw->getType());
+      }
       writes(inst, guard, p);
       atomicRMW(*rmw, st, guard);
+      if (shared) checkInitRead(p, rmw->getPointerOperand(), rmw->getType());
       return true;
     }
     if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
@@ -19828,10 +19880,10 @@ private:
       }
       if ((threads || mutexOnly) && mutexStorage(cx->getPointerOperand(), p))
         throw Unsupported("raw mutex atomic access");
-      accessChecks(inst, guard, p, ty, st);
-      checkInitRead(p, cx->getPointerOperand(), ty);
       bool shared = threads && !privateAddress(p);
+      if (!shared) accessChecks(inst, guard, p, ty, st);
       Term old = shared ? threadAtomicRead(*cx, p, ty, guard, st) : enc.fromBits(mem.load(st, p, ty), ty);
+      checkInitRead(p, cx->getPointerOperand(), ty);
       old = historicalRead(inst, cx->getPointerOperand(), p, ty, old);
       Term expected = enc.value(cx->getCompareOperand());
       // Pointers compare as icmp eq compares them; i1 compares as BV1.
@@ -20934,7 +20986,10 @@ private:
     if (threads || mutexOnly) {
       threadHeap.push_back({p, t.land(guard, ok), trace.clock, reused});
       if (isCalloc) mem.fill(threadInitial, p, t.bv(0, 8));
-      else mem.markGarbage(threadInitial, p);
+      else {
+        mem.markGarbage(threadInitial, p);
+        if (opts.uninitCheck) mem.markUninitialised(threadInitial, p);
+      }
     }
     if (isCalloc) {
       // A size that is not constant gets a constant array of zeros, whatever
@@ -21109,6 +21164,8 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
+  struct ByteInit { Term value, read, initial; };
+  DenseMap<size_t, ByteInit> eventInit;
   // The storage each memory event may access, from its address's complete
   // points-to set. Sets that share a site join one region. Without a
   // complete set for every access, all of them stay in one unknown region.
