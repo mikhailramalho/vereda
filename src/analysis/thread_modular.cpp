@@ -1,7 +1,9 @@
 // Stage analysis: replace interference with independent nondeterministic reads.
 #include "analysis/thread_modular.h"
 #include "analysis/andersen.h"
+#include "analysis/thread_graph.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "ir/mutex.h"
 #include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -23,6 +25,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
     return false;
   SmallVector<Function *> functions{&entry};
   SmallPtrSet<Function *, 16> seen;
+  ThreadGraph graph;
   SmallVector<CallInst *> creates, synchronization;
   SmallVector<LoadInst *> loads;
   SmallVector<StoreInst *> stores;
@@ -44,27 +47,26 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
           if (c->isByValArgument(a)) return false;
         StringRef name = callee->getName();
         if (name.starts_with("pthread_") && !ir::hasLibrarySemantics(*callee)) return false;
-        if (name == "pthread_create") {
-          if (f != &entry || c->arg_size() != 4 || !c->getType()->isIntegerTy(32) ||
-              !c->getArgOperand(0)->getType()->isPointerTy() ||
-              !c->getArgOperand(3)->getType()->isPointerTy() ||
-              !isa<ConstantPointerNull>(c->getArgOperand(1))) return false;
-          auto *worker = dyn_cast<Function>(c->getArgOperand(2)->stripPointerCasts());
+        auto edge = graph.edge(*c, name);
+        auto op = edge.op;
+        if (op == ir::SyncOp::Create) {
+          if (f != &entry || !edge.defaultSpawn() || !c->getType()->isIntegerTy(32) ||
+              !edge.handle->getType()->isPointerTy() || !edge.argument->getType()->isPointerTy()) return false;
+          auto *worker = edge.worker();
           if (!worker || worker->isDeclaration() || worker->arg_size() != 1 ||
               !worker->getReturnType()->isPointerTy() ||
               !worker->getArg(0)->getType()->isPointerTy()) return false;
           creates.push_back(c);
           functions.push_back(worker);
-        } else if (name == "pthread_join" || name == "pthread_mutex_lock" ||
-                   name == "pthread_mutex_unlock") {
+        } else if (op == ir::SyncOp::Join || op == ir::SyncOp::MutexLock ||
+                   op == ir::SyncOp::MutexUnlock) {
           // Ignoring waiting over-approximates progress. Restrict joins to
           // the form that does not write a thread's return value.
-          if (name == "pthread_join" && (c->arg_size() != 2 ||
-              !isa<ConstantPointerNull>(c->getArgOperand(1)))) return false;
+          if (op == ir::SyncOp::Join && !edge.ignoresResult()) return false;
           if (!c->getType()->isIntegerTy()) return false;
-          if (name != "pthread_join") {
+          if (op != ir::SyncOp::Join) {
             if (c->arg_size() != 1) return false;
-            auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
+            auto *g = dyn_cast<GlobalVariable>(edge.mutex->stripPointerCasts());
             if (!g || !ir::defaultMutex(*g)) return false;
             mutexes.insert(g);
           }
@@ -88,7 +90,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
         else if (!name.starts_with("__VERIFIER_nondet_") &&
                  !name.starts_with("__vereda_check_") &&
                  name != "__vereda_uninitialised" && name != "__vereda_error_label" &&
-                 name != "__ubsan_handle_nonnull_arg" &&
+                 !ir::isSanitizerReport(name) &&
                  name != "__VERIFIER_assert" && name != "__VERIFIER_assume" &&
                  !ir::endsProcess(name) && !ir::reportsError(name, c->arg_size())) return false;
       } else if (isa<InvokeInst, CallBrInst>(i)) return false;
@@ -181,8 +183,8 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   }
   std::set<const Value *> opaqueWrites;
   for (auto *c : synchronization)
-    if (ir::calledFunction(*c)->getName() != "pthread_join") {
-      auto *obj = c->getArgOperand(0)->stripPointerCasts();
+    if (auto *lock = graph.edge(*c, ir::calledFunction(*c)->getName()).mutex) {
+      auto *obj = lock->stripPointerCasts();
       written.insert(obj);
       opaqueWrites.insert(obj);
     }

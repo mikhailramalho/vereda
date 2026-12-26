@@ -8,6 +8,7 @@
 #include "ir/pass_analyses.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
+#include "ir/threads.h"
 #include "util/assert.h"
 #include "util/log.h"
 #include "util/unsupported.h"
@@ -7150,9 +7151,7 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       StringRef name = g->getName();
       if (name == "reach_error" || name.starts_with("__ubsan_") ||
           name.starts_with("__vereda_") || name.starts_with("_R") ||
-          name.starts_with("_ZN") ||
-          (g->getMetadata("vereda.linked.model") &&
-           is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
+          name.starts_with("_ZN") || interceptedModel(*c, *g))
         continue;
       // Only copied functions need origins. Retain tags inherited from
       // inner callees, which were expanded earlier in this order.
@@ -9150,15 +9149,16 @@ static Function *pointerStart(Function &f) {
 // before anything looks for threads or locks, so that no later stage needs the
 // C11 names. A name used other than by a direct call keeps its body.
 static Error mapC11Threads(Module &m, StringRef dir) {
-  static constexpr const char *names[] = {
-      "thrd_create", "thrd_join", "thrd_exit", "thrd_detach", "thrd_current", "thrd_equal",
-      "thrd_yield", "thrd_sleep", "mtx_init", "mtx_lock", "mtx_trylock", "mtx_timedlock",
-      "mtx_unlock", "mtx_destroy", "cnd_init", "cnd_wait", "cnd_timedwait", "cnd_signal",
-      "cnd_broadcast", "cnd_destroy", "call_once", "tss_create", "tss_get", "tss_set",
-      "tss_delete"};
-  if (none_of(names, [&](StringRef name) {
-        Function *f = m.getFunction(name);
-        return f && f->isDeclaration() && !f->use_empty();
+  auto adapter = [](StringRef name) {
+    SyncOp op = syncOp(name);
+    return op == SyncOp::C11Mutex || op == SyncOp::C11Cond ||
+           is_contained<StringRef>({"thrd_create", "thrd_join", "thrd_exit", "thrd_detach",
+                                    "thrd_current", "thrd_equal", "thrd_yield", "thrd_sleep",
+                                    "call_once", "tss_create", "tss_get", "tss_set", "tss_delete"},
+                                   name);
+  };
+  if (none_of(m, [&](const Function &f) {
+        return f.isDeclaration() && !f.use_empty() && adapter(f.getName());
       }))
     return Error::success();
   SmallString<128> path(dir);
@@ -9178,7 +9178,7 @@ static Error mapC11Threads(Module &m, StringRef dir) {
     if (f.isDeclaration())
       continue;
     Function *used = m.getFunction(f.getName());
-    if (is_contained(names, f.getName()) && used && used->isDeclaration() &&
+    if (used && used->isDeclaration() && adapter(f.getName()) &&
         used->getFunctionType() == f.getFunctionType())
       mapped.push_back(used->getName());
     else
@@ -9193,7 +9193,8 @@ static Error mapC11Threads(Module &m, StringRef dir) {
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
   for (StringRef name : mapped) {
-    if (name.starts_with("mtx_") || name.starts_with("cnd_"))
+    SyncOp op = syncOp(name);
+    if (op == SyncOp::C11Mutex || op == SyncOp::C11Cond)
       m.getOrInsertNamedMetadata("vereda.c11.sync");
     Function *f = m.getFunction(name);
     f->setLinkage(GlobalValue::InternalLinkage);
@@ -9316,6 +9317,107 @@ static void dropBodyPromises(Module &m) {
     cast<Instruction>(u)->eraseFromParent();
 }
 
+// The standalone synchronization ledger needs the same ABI evidence as
+// threaded execution, even when no pthread_create survives in the module.
+static void annotateSyncStorage(Module *module) {
+  LLVMContext &ctx = module->getContext();
+  // This pass preserves type definitions and debug types. Cache both
+  // layouts, including unknown or conflicting module-wide evidence.
+  struct SyncLayout {
+    bool scanned = false;
+    StructType *fallback = nullptr;
+    uint64_t size = 0, align = 0;
+  } mutexLayout, condLayout;
+  for (Function &f : *module)
+    for (Instruction &i : instructions(f)) {
+      auto *call = dyn_cast<CallBase>(&i);
+      auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
+                          : nullptr;
+      StringRef name = callee ? callee->getName() : StringRef();
+      // Preserve the declared pthread storage extent before InstCombine
+      // lowers field GEPs to byte offsets. The same extent also lets a
+      // pre-spawn query skip an unused default initialization.
+      if (call && callee && hasLibrarySemantics(*callee) && call->arg_size() >= 1 &&
+          (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
+        auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
+        StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
+        auto libraryType = [&](StructType *candidate) { return namedSyncType(candidate, expected); };
+        // Opaque pointers to malloc storage need not retain a typed GEP.
+        // Recover the ABI type from the module instead of guessing a host
+        // size. Reject ambiguous layouts rather than choosing one.
+        auto &layout = expected == "pthread_mutex_t" ? mutexLayout : condLayout;
+        if (!layout.scanned) {
+          layout.scanned = true;
+          StructType *fallback = nullptr;
+          for (StructType *candidate : module->getIdentifiedStructTypes()) {
+            if (!libraryType(candidate) ||
+                !candidate->isSized()) continue;
+            if (fallback && (module->getDataLayout().getTypeAllocSize(fallback) !=
+                             module->getDataLayout().getTypeAllocSize(candidate) ||
+                             module->getDataLayout().getABITypeAlign(fallback) !=
+                             module->getDataLayout().getABITypeAlign(candidate))) {
+              fallback = nullptr;
+              break;
+            }
+            fallback = candidate;
+          }
+          layout.fallback = fallback;
+          auto &size = layout.size;
+          auto &align = layout.align;
+          // A declaration using opaque pointers may leave no LLVM struct.
+          // Its source typedef still records sizeof in debug information.
+          DebugInfoFinder finder;
+          finder.processModule(*module);
+          for (DIType *dt : finder.types()) {
+            if (dt->getName() != expected && dt->getName() != c11SyncName(expected)) continue;
+            while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
+            if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
+            uint64_t bytes = dt->getSizeInBits() / 8;
+            // An omitted composite alignment can be conservatively
+            // reconstructed from its members. Packed records may be
+            // over-aligned here, which only restricts admission.
+            SmallPtrSet<DIType *, 16> visiting;
+            std::function<uint64_t(DIType *)> alignment = [&](DIType *part) -> uint64_t {
+              if (!part || !visiting.insert(part).second) return 1;
+              if (part->getAlignInBits()) return part->getAlignInBits() / 8;
+              if (auto *d = dyn_cast<DIDerivedType>(part)) return alignment(d->getBaseType());
+              if (auto *c = dyn_cast<DICompositeType>(part)) {
+                uint64_t result = alignment(c->getBaseType());
+                for (DINode *element : c->getElements())
+                  if (auto *member = dyn_cast<DIType>(element))
+                    result = std::max(result, alignment(member));
+                return result;
+              }
+              unsigned bits = part->getSizeInBits();
+              return bits ? module->getDataLayout().getABITypeAlign(
+                  IntegerType::get(ctx, bits)).value() : 1;
+            };
+            uint64_t required = alignment(dt);
+            if (size && size != bytes) { size = 0; break; }
+            size = bytes;
+            align = required;
+          }
+        }
+        if (!libraryType(type))
+          type = layout.fallback;
+        uint64_t size = layout.size, align = layout.align;
+        if (type && type->isSized()) {
+          uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+          if (size && size != moduleSize)
+            throw Unsupported("conflicting pthread type extents");
+          size = moduleSize;
+          align = module->getDataLayout().getABITypeAlign(type).value();
+        }
+        if (size && align) {
+          call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
+              ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
+          call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
+              ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
+        }
+      }
+    }
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -9339,11 +9441,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
+  bool threaded = needsThreadModel(*module);
+  if (threaded || needsMutexLedger(*module))
+    annotateSyncStorage(module.get());
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Only private stack accesses may
   // be combined. A captured alloca can be accessed by another thread.
-  if (needsThreadModel(*module)) {
+  if (threaded) {
     for (Function &f : *module)
       for (Instruction &i : make_early_inc_range(instructions(f)))
         splitThreadAggregate(i);
@@ -9390,13 +9495,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
           CallInst::Create(end, "", ret->getIterator());
     }
-    // This pass preserves type definitions and debug types. Cache both
-    // layouts, including unknown or conflicting module-wide evidence.
-    struct SyncLayout {
-      bool scanned = false;
-      StructType *fallback = nullptr;
-      uint64_t size = 0, align = 0;
-    } mutexLayout, condLayout;
     // A pure unsupported operation (e.g. an unused pthread_getcpuclockid or relaxed
     // atomic load) can disappear in InstCombine. Retain its execution point
     // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
@@ -9439,87 +9537,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         // could otherwise replace a call with one indivisible wide store.
         if (callee && callee->isDeclaration() && threadByteModel(name))
           call->addFnAttr(Attribute::NoBuiltin);
-        // Preserve the declared pthread storage extent before InstCombine
-        // lowers field GEPs to byte offsets. The same extent also lets a
-        // pre-spawn query skip an unused default initialization.
-        if (call && callee && hasLibrarySemantics(*callee) && call->arg_size() >= 1 &&
-            (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
-          auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
-          StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
-          auto libraryType = [&](StructType *candidate) { return namedSyncType(candidate, expected); };
-          // Opaque pointers to malloc storage need not retain a typed GEP.
-          // Recover the ABI type from the module instead of guessing a host
-          // size. Reject ambiguous layouts rather than choosing one.
-          auto &layout = expected == "pthread_mutex_t" ? mutexLayout : condLayout;
-          if (!layout.scanned) {
-            layout.scanned = true;
-            StructType *fallback = nullptr;
-            for (StructType *candidate : module->getIdentifiedStructTypes()) {
-              if (!libraryType(candidate) ||
-                  !candidate->isSized()) continue;
-              if (fallback && (module->getDataLayout().getTypeAllocSize(fallback) !=
-                               module->getDataLayout().getTypeAllocSize(candidate) ||
-                               module->getDataLayout().getABITypeAlign(fallback) !=
-                               module->getDataLayout().getABITypeAlign(candidate))) {
-                fallback = nullptr;
-                break;
-              }
-              fallback = candidate;
-            }
-            layout.fallback = fallback;
-            auto &size = layout.size;
-            auto &align = layout.align;
-            // A declaration using opaque pointers may leave no LLVM struct.
-            // Its source typedef still records sizeof in debug information.
-            DebugInfoFinder finder;
-            finder.processModule(*module);
-            for (DIType *dt : finder.types()) {
-              if (dt->getName() != expected && dt->getName() != c11SyncName(expected)) continue;
-              while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
-              if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
-              uint64_t bytes = dt->getSizeInBits() / 8;
-              // An omitted composite alignment can be conservatively
-              // reconstructed from its members. Packed records may be
-              // over-aligned here, which only restricts admission.
-              SmallPtrSet<DIType *, 16> visiting;
-              std::function<uint64_t(DIType *)> alignment = [&](DIType *part) -> uint64_t {
-                if (!part || !visiting.insert(part).second) return 1;
-                if (part->getAlignInBits()) return part->getAlignInBits() / 8;
-                if (auto *d = dyn_cast<DIDerivedType>(part)) return alignment(d->getBaseType());
-                if (auto *c = dyn_cast<DICompositeType>(part)) {
-                  uint64_t result = alignment(c->getBaseType());
-                  for (DINode *element : c->getElements())
-                    if (auto *member = dyn_cast<DIType>(element))
-                      result = std::max(result, alignment(member));
-                  return result;
-                }
-                unsigned bits = part->getSizeInBits();
-                return bits ? module->getDataLayout().getABITypeAlign(
-                    IntegerType::get(ctx, bits)).value() : 1;
-              };
-              uint64_t required = alignment(dt);
-              if (size && size != bytes) { size = 0; break; }
-              size = bytes;
-              align = required;
-            }
-          }
-          if (!libraryType(type))
-            type = layout.fallback;
-          uint64_t size = layout.size, align = layout.align;
-          if (type && type->isSized()) {
-            uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
-            if (size && size != moduleSize)
-              throw Unsupported("conflicting pthread type extents");
-            size = moduleSize;
-            align = module->getDataLayout().getABITypeAlign(type).value();
-          }
-          if (size && align) {
-            call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
-                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
-            call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
-                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
-          }
-        }
         // An empty compiler barrier has no machine-level effect. Keep it
         // until lowerInlineAsm so the optimizer still sees its clobbers.
         bool assembly = call && call->isInlineAsm() &&
@@ -9548,23 +9565,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (callee && hasLibrarySemantics(*callee) && name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
-                                      "pthread_self", "pthread_attr_init", "pthread_attr_destroy",
-                                      "pthread_attr_setdetachstate", "pthread_attr_setscope",
-                                      "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
-                                      "pthread_attr_setstacksize",
-                                      "pthread_key_create", "pthread_key_delete",
-                                      "pthread_getspecific", "pthread_setspecific",
-                                      "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
-                                      "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
-                                      "pthread_mutex_unlock", "pthread_mutex_trylock",
-                                      "pthread_mutex_destroy", "pthread_cond_init",
-                                      "pthread_cond_wait", "pthread_cond_timedwait",
-                                      "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
-                                      "pthread_barrier_init", "pthread_barrier_wait",
-                                      "pthread_barrier_destroy", "pthread_once",
-                                      "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
-                                      "pthread_rwlock_unlock"}, name)) ||
+             !pthreadOp(syncOp(name))) ||
             (callee && hasLibrarySemantics(*callee) &&
              is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory"}, name)))

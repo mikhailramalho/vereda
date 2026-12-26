@@ -1,4 +1,5 @@
 #include "witness/witness.h"
+#include "witness/replay.h"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/Hashing.h>
@@ -473,8 +474,6 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   // library model gets none, and so does a value with no C constant.
   std::string content;
   raw_string_ostream os(content);
-  std::optional<walker::Step> target;
-  std::optional<ir::SourceLoc> unreplayedScalar;
   size_t lastBranching = std::string::npos; // where the last waypoint starts, if branching
   // The input file of each interned location, or null.
   DenseMap<uint32_t, const Source *> sourceByLoc;
@@ -509,29 +508,6 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
            << ":" << loc.col << " (" << trace.text(step) << "): " << reason << "\n";
   };
   auto visit = [&](const walker::Step &step) {
-    if (step.kind == walker::Step::ScalarSummary) {
-      const APInt *entered = model.value(step.guard);
-      if (!entered || !entered->isZero()) {
-        unreplayedScalar = trace.loc(step);
-        return true;
-      }
-      return false;
-    }
-    bool isCheck = step.kind == walker::Step::Check;
-    if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
-        step.kind == walker::Step::Blocked || step.kind == walker::Step::Assumption)
-      return false;
-    const APInt *reached = model.value(step.guard);
-    if (!reached) {
-      omit(step, "cannot recover path guard");
-      return false;
-    }
-    if (!reached->isOne())
-      return false;
-    if (isCheck) {
-      target = step;
-      return true;
-    }
     const ir::SourceLoc &stepLoc = trace.loc(step);
     auto [src, fresh] = sourceByLoc.try_emplace(step.loc);
     if (fresh) {
@@ -539,11 +515,11 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       src->second = file == files.end() ? nullptr : &file->second;
     }
     if (!src->second || !stepLoc.line)
-      return false;
+      return;
     const Source &source = *src->second;
     if (step.kind == walker::Step::Branch) {
       if (skippedSites.contains(site(step)))
-        return false;
+        return;
       auto [it, fresh] =
           keywordCache.try_emplace(KeywordKey{&source, stepLoc.line, stepLoc.col});
       if (fresh)
@@ -554,7 +530,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
         waypoint(os, "branching", stepLoc.file, it->second->first, it->second->second,
                  stepLoc.function, trace.text(step));
       }
-      return false;
+      return;
     }
     std::string value = constraint(model, trace, step, info);
     if (value.empty())
@@ -569,106 +545,14 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       waypoint(os, "function_return", stepLoc.file, stepLoc.line, it->second, stepLoc.function,
                value);
     }
-    return false;
   };
-  // Freeze observations before substitutions introduce extra array reads.
-  std::map<size_t, std::vector<encode::Term>> reads;
-  for (const auto &summary : trace.summaryRanges())
-    for (size_t i = summary.begin; i < summary.end; ++i)
-      if (trace[i].kind == walker::Step::Call)
-        reads[i] = model.replayReads(trace[i].value, summary.index);
-
-  // Summary ends advance monotonically. Index the suffix only when a
-  // partial replay needs it. A violated check bounds each search window.
-  std::map<uint32_t, size_t> lastCall;
-  size_t windowEnd = 0;
-  auto reused = [&](size_t begin, uint32_t loc) {
-    if (begin > windowEnd || !windowEnd) {
-      lastCall.clear();
-      for (windowEnd = begin; windowEnd < trace.size(); ++windowEnd) {
-        const auto &step = trace[windowEnd];
-        if (step.kind == walker::Step::Check && step.check == violated &&
-            model.reaches(step.guard))
-          break;
-        if (step.kind == walker::Step::Call && model.reaches(step.guard))
-          lastCall[step.loc] = windowEnd;
-      }
-    }
-    auto it = lastCall.find(loc);
-    return it != lastCall.end() && it->second >= begin;
-  };
-
-  size_t range = 0;
-  for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
-    const auto &ranges = trace.summaryRanges();
-    if (range >= ranges.size() || ranges[range].begin != pos) {
-      visit(trace[pos++]);
-      continue;
-    }
-    const auto &summary = ranges[range++];
-    const APInt *entered = model.value(summary.guard);
-    const APInt *count = entered && entered->isOne() ? model.value(summary.trips) : nullptr;
-    if (count) {
-      APInt trips = *count;
-      const APInt *lower = summary.lower ? model.value(summary.lower) : nullptr;
-      APInt first = lower ? *lower : APInt(trips.getBitWidth(), 0);
-      // A return waypoint binds the next call at its site. Replay the prefix
-      // through the last observed choice, including intervening calls. Reads
-      // outside this range cannot affect its summarized memory. Unobserved
-      // suffixes stay existential and cost no per-iteration work.
-      APInt end = first;
-      for (size_t i = summary.begin; i < summary.end && end != trips; ++i) {
-        if (trace[i].kind == walker::Step::Call) {
-          for (auto read : reads[i]) {
-            const APInt *v = model.value(read);
-            if (!v) { end = trips; break; }
-            APInt at = v->zextOrTrunc(trips.getBitWidth());
-            if (at.uge(first) && at.ult(trips) && at.uge(end))
-              end = at + 1;
-          }
-          // Reusing a call site after the loop needs all preceding calls at
-          // that site, even when their return values are otherwise unused.
-          if (end != trips && reused(summary.end, trace[i].loc))
-            end = trips;
-        }
-        if (trace[i].kind == walker::Step::Check && trace[i].check == violated &&
-            model.reaches(trace[i].guard)) {
-          const APInt *at = model.value(summary.index);
-          if (!at) end = trips;
-          else if (at->uge(first) && at->ult(trips) && at->uge(end)) end = *at + 1;
-        }
-      }
-      for (APInt iteration = first; iteration.ult(end) && !target && !unreplayedScalar;
-           ++iteration) {
-        for (size_t i = summary.begin; i < summary.end; ++i) {
-          walker::Step step = trace[i];
-          if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Blocked || step.kind == walker::Step::Assumption ||
-              (step.kind == walker::Step::Check && step.check != violated))
-            continue;
-          step.guard = model.atIteration(step.guard, summary.index, iteration);
-          if (step.value)
-            step.value = model.atIteration(step.value, summary.index, iteration);
-          if (visit(step))
-            break;
-        }
-      }
-      if (end.ult(trips) && !target)
-        for (size_t i = summary.begin; i < summary.end; ++i)
-          if (trace[i].kind == walker::Step::Branch)
-            skippedSites.insert(site(trace[i]));
-    } else if (!entered || !entered->isZero()) {
-      for (size_t i = summary.begin; i < summary.end; ++i)
-        if (trace[i].kind == walker::Step::Call || trace[i].kind == walker::Step::Branch)
-          omit(trace[i], "cannot recover summary iteration count");
-        else if (trace[i].kind == walker::Step::Check && trace[i].check == violated)
-          visit(trace[i]);
-    }
-    pos = summary.end;
-  }
-  if (unreplayedScalar)
+  auto skipped = [&](const walker::Step &step) { skippedSites.insert(site(step)); };
+  auto [target, barrier] = replayTrace(model, trace, checks, violated,
+                                       {ReplayVisitor::Witness, visit, {}, skipped, omit});
+  if (barrier)
     return createStringError("cannot write a violation witness across an unreplayed "
                              "scalar loop summary at " +
-                             unreplayedScalar->display());
+                             trace.loc(*barrier).display());
   if (!target)
     return createStringError("cannot locate the violated check in the trace");
   if (!cleanup && trace.text(*target) != "reach_error")
